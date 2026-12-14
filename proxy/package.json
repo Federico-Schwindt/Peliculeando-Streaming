@@ -1,0 +1,14 @@
+{
+  "name": "peliculeando-stream-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Portable stream-resolver proxy (real Chromium TLS) for Peliculeando. Runs on your PC or a VPS.",
+  "scripts": {
+    "start": "node server.mjs",
+    "postinstall": "echo \"\\n→ Ahora corré: npx playwright install chromium\\n\""
+  },
+  "dependencies": {
+    "playwright": "^1.49.0"
+  }
+}

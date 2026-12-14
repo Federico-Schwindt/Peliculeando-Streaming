@@ -54,9 +54,12 @@ export function StreamPlayer({
         const h = btoa(JSON.stringify(j.headers || {}));
         const proxy = (u: string) =>
           `/api/hls-proxy?url=${encodeURIComponent(u)}&h=${encodeURIComponent(h)}`;
+        // j.direct → the resolver proxy already returns ready-to-play URLs
+        // (its own /hls). Wrapping them again in /api/hls-proxy would send the
+        // stream back through Vercel's blocked IP, so use them as-is.
         const mirrors = [j.playlist, ...(j.fallbacks || [])]
           .filter(Boolean)
-          .map((u: string) => proxy(u));
+          .map((u: string) => (j.direct ? u : proxy(u)));
         setSources(mirrors);
         setStatus('ready');
 
