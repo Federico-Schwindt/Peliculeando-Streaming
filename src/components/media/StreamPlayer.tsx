@@ -14,11 +14,15 @@ export function StreamPlayer({
   id,
   season,
   episode,
+  title,
 }: {
   type: 'movie' | 'tv';
   id: number | string;
   season?: number;
   episode?: number;
+  /** Spanish title — forwarded to the resolver so the Latino-dub source (cuevana)
+   *  can find the right title (the proxy has no TMDB key of its own). */
+  title?: string;
 }) {
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [sources, setSources] = useState<string[]>([]);
@@ -37,6 +41,7 @@ export function StreamPlayer({
     setCaptions([]);
 
     const params = new URLSearchParams({ type, id: String(id) });
+    if (title) params.set('title', title);
     if (type === 'tv') {
       params.set('season', String(season || 1));
       params.set('episode', String(episode || 1));
@@ -54,9 +59,12 @@ export function StreamPlayer({
         const h = btoa(JSON.stringify(j.headers || {}));
         const proxy = (u: string) =>
           `/api/hls-proxy?url=${encodeURIComponent(u)}&h=${encodeURIComponent(h)}`;
+        // j.direct → the resolver proxy already returns ready-to-play URLs
+        // (its own /hls). Wrapping them again in /api/hls-proxy would send the
+        // stream back through Vercel's blocked IP, so use them as-is.
         const mirrors = [j.playlist, ...(j.fallbacks || [])]
           .filter(Boolean)
-          .map((u: string) => proxy(u));
+          .map((u: string) => (j.direct ? u : proxy(u)));
         setSources(mirrors);
         setStatus('ready');
 
@@ -79,7 +87,7 @@ export function StreamPlayer({
       ctrl.abort();
       clearTimeout(timer);
     };
-  }, [type, id, season, episode, reload]);
+  }, [type, id, season, episode, title, reload]);
 
   if (status === 'loading') {
     return (

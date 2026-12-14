@@ -176,6 +176,7 @@ export default function WatchPage({ params }: { params: { type: string; id: stri
             id={id}
             season={season}
             episode={episode}
+            title={title}
           />
         )}
       </div>

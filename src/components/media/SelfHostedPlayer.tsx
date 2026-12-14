@@ -121,6 +121,10 @@ export function SelfHostedPlayer({
       hls.on(Hls.Events.LEVEL_SWITCHED, (_e, d) => setCurLevel(hls.autoLevelEnabled ? -1 : d.level));
       hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => {
         setAudioTracks(hls.audioTracks.map((t, i) => ({ i, label: t.name || t.lang || `Audio ${i + 1}` })));
+        // Auto-prefer a Spanish dub when the title offers one.
+        const isES = (s: string) => /\b(es|spa|lat|esp)\b|españ|espan|castellano|latino|spanish/i.test(s || '');
+        const esIdx = hls.audioTracks.findIndex((t) => isES(t.lang || '') || isES(t.name || ''));
+        if (esIdx >= 0 && hls.audioTrack !== esIdx) hls.audioTrack = esIdx;
         setCurAudio(hls.audioTrack);
       });
       hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, (_e, d) => setCurAudio(d.id));
