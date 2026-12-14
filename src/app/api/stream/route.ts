@@ -20,6 +20,8 @@ export async function GET(req: NextRequest) {
       id,
       season: Number(sp.get('season')) || undefined,
       episode: Number(sp.get('episode')) || undefined,
+      title: sp.get('title') || undefined,
+      year: sp.get('year') || undefined,
     });
 
     if (!result) {

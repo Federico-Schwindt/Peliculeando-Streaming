@@ -4,10 +4,11 @@ Mini-servicio que resuelve y sirve streams usando **Chromium real** (TLS/fingerp
 de navegador), porque fuentes como **VixSrc** devuelven HLS multi-audio pero
 **bloquean con 403** a Node/curl y a IPs de datacenter (Vercel).
 
-> **Audio:** por defecto usa **VixSrc** (confiable, ad-free, audio **italiano/inglés**;
-> si un título trae pista española el player la elige solo). Para **doblaje español
-> en la mayoría de títulos** hay que activar un provider Latino — ver sección
-> **"Español (doblaje)"** más abajo.
+> **Audio:** por defecto el orden es **`cuevana,vixsrc`** → intenta **doblaje
+> Latino real** (cuevana3n.pro, ad-free, extraído headless) y si no hay cae a
+> **VixSrc** (confiable, audio italiano/inglés). cuevana es más lento (~30-55s:
+> busca el slug por título y sniffea el embed Latino). Para inglés rápido:
+> `PROVIDER_ORDER="vixsrc"`. Ver **"Español (doblaje)"** más abajo.
 
 La app de Next queda como cliente fino y apunta acá con la variable
 `STREAM_PROXY_BASE`. **Portable**: hoy corre en tu PC, mañana en un VPS cambiando
@@ -80,32 +81,38 @@ funcionan (audio it/en + pista española cuando el título la trae + subtítulos
 
 ## Español (doblaje)
 
-VixSrc es de origen italiano: entrega **it/en**, no español, ni siquiera en títulos
-mainstream. Para doblaje Latino el proxy ya trae providers cableados, **apagados por
-defecto** porque su mejor fuente (vidsrc.cc, única con servidores etiquetados Latino)
-estaba caída en desarrollo y un host inalcanzable mete latencia.
+VixSrc es de origen italiano: entrega **it/en**, no español. El **doblaje Latino real**
+lo trae el provider **`cuevana`** (activo por defecto, primero en el orden).
 
-**Activarlo** (cuando una fuente esté viva) con la env `PROVIDER_ORDER`:
+Cómo funciona `cuevana`:
+1. Busca el título en `cuevana3n.pro` (`/explorar?s=`) y resuelve el `/pelicula/{slug}`
+   (por eso necesita el **título** — el proxy no tiene TMDB key; la app lo manda por
+   query `?title=`, tomado del catálogo/URL).
+2. Lee los tokens de los servidores **Latino** (`data-server`) de la página.
+3. Sniffea cada embed headless (sin clicks, sin ads) y toma el `master.m3u8`,
+   **descartando** el host de Lulustream (`tnmr.org`), cuyo CDN está CORS/sesión-locked.
+   Los otros hosts Latino (`morencius.com`, `vibuxer.com`) sirven el video como
+   **PNG-polyglot** (un PNG mínimo + el MPEG-TS real anexado) para abusar CDNs de imágenes;
+   el endpoint `/hls` hace el **de-PNG** (salta hasta después del `IEND`) y entrega TS limpio.
 
+Orden de providers con `PROVIDER_ORDER`:
 ```bash
-# Latino primero, VixSrc de respaldo:
-PROVIDER_ORDER="vidsrccc,vixsrc" node server.mjs
-# sumando el sniffer headless genérico:
-PROVIDER_ORDER="vidsrccc,vidsrcnet,vixsrc" node server.mjs
+# default: Latino primero, VixSrc de respaldo
+PROVIDER_ORDER="cuevana,vixsrc" node server.mjs
+# solo inglés, rápido (~1.5s):
+PROVIDER_ORDER="vixsrc" node server.mjs
 ```
+`cuevana` es más lento (~30-55s: scrape del slug + 1-2 sniffs headless). Solo movies por ahora.
 
-Providers incluidos:
-- **`vidsrccc`** — API de vidsrc.cc que lista servidores *por nombre*, así el proxy
-  elige el que diga Latino/Castellano/Español. Falla rápido si el host está caído.
-- **`vidsrcnet`** — sin API limpia: usa el **sniffer headless** (`sniffM3U8`) que carga
-  el embed en Chromium, bloquea el redirect del top-frame a dominios de ads, traga
-  popups y captura el primer `.m3u8` que pida cualquier iframe. Lento (~15s) y mayormente
-  inglés; opt-in.
+Otros providers (opt-in, mayormente inglés):
+- **`vidsrccc`** — API de vidsrc.cc que lista servidores por nombre. Falla rápido si el host está caído.
+- **`vidsrcnet`** — sniffer headless genérico (`sniffM3U8`). Lento.
 - **`vixsrc`** — respaldo confiable it/en.
 
 Verificar qué devuelve y en qué idioma:
 ```bash
-curl "http://localhost:8787/resolve?type=movie&id=1241982&lang=es"   # mirá "provider" y "attempts"
+curl "http://localhost:8787/resolve?type=movie&id=1300968&lang=es&title=Los%20Juegos%20del%20Hambre"
+# mirá "provider" (cuevana = Latino) y "attempts"
 ```
 
 ## Agregar más fuentes

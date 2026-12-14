@@ -55,14 +55,15 @@ async function ensureBrowser() {
   console.log('[proxy] Chromium listo');
 }
 
-async function getPage(origin) {
+async function getPage(origin, landingUrl) {
   await ensureBrowser();
   let page = pages.get(origin);
   if (page && !page.isClosed()) return page;
   page = await context.newPage();
-  // A bare origin load establishes cookies + lets us do same-origin fetch().
+  // Land on a real 200 page of this origin (the player embed when we have its URL,
+  // else the bare origin) so same-origin fetch() and the origin's CORS apply.
   // Short timeout so a dead/slow host can't stall the whole resolve.
-  await page.goto(origin + '/', { waitUntil: 'domcontentloaded', timeout: 8000 }).catch(() => {});
+  await page.goto(landingUrl || origin + '/', { waitUntil: 'domcontentloaded', timeout: 9000 }).catch(() => {});
   pages.set(origin, page);
   return page;
 }
@@ -78,9 +79,16 @@ function originOf(url) {
 // Referer + session cookies — so the page must actually sit on the embed URL.
 async function realFetch(url, headers = {}) {
   await ensureBrowser();
-  const origin = originOf(url);
   const referer = headers.Referer || headers.referer;
-  const page = await getPage(origin);
+
+  // Fetch from the PLAYER's origin (the referer), exactly like the real player's
+  // hls.js does: the CDN serves that referer and sends CORS for it, whereas its
+  // own origin often 403s a bare navigation so we can't host a page there.
+  const pageOrigin = referer ? originOf(referer) : originOf(url);
+  // If the referer carries a path (the player embed URL), land the page there —
+  // a real 200 page — instead of the origin root, which many hosts 403 or redirect.
+  const landing = referer && /^https?:\/\/[^/]+\/.+/.test(referer) ? referer : undefined;
+  const page = await getPage(pageOrigin, landing);
 
   // fetch() can't set Referer from JS, but Playwright's extra headers can — this
   // makes the page's requests carry the embed Referer the CDN checks, without a
@@ -93,23 +101,50 @@ async function realFetch(url, headers = {}) {
   const passHeaders = {};
   if (headers.Range) passHeaders.Range = headers.Range;
 
-  const result = await page.evaluate(
-    async ([u, h]) => {
-      const res = await fetch(u, { headers: h, credentials: 'include' });
-      const ab = await res.arrayBuffer();
-      const bytes = new Uint8Array(ab);
-      let bin = '';
-      const chunk = 0x8000;
-      for (let i = 0; i < bytes.length; i += chunk) {
-        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  // Strategy: fire the fetch from the real page (full Chrome fingerprint + Referer
+  // + the embed's session cookies) and capture the RESPONSE AT THE NETWORK LAYER.
+  // The JS fetch itself may throw on CORS, but Playwright's response event still
+  // sees the bytes — so CORS-locked CDNs (Lulustream/tnmr.org) are readable anyway.
+  const captured = new Promise((resolve) => {
+    const onResp = async (res) => {
+      if (res.url() !== url) return;
+      page.off('response', onResp);
+      try {
+        resolve({ status: res.status(), headers: res.headers(), body: await res.body() });
+      } catch {
+        resolve(null);
       }
-      const hdrs = {};
-      res.headers.forEach((v, k) => (hdrs[k] = v));
-      return { status: res.status, headers: hdrs, b64: btoa(bin) };
-    },
-    [url, passHeaders],
-  );
-  return { status: result.status, headers: result.headers, body: Buffer.from(result.b64, 'base64') };
+    };
+    page.on('response', onResp);
+    setTimeout(() => { page.off('response', onResp); resolve(null); }, 20000);
+  });
+  await page
+    .evaluate(([u, h]) => { fetch(u, { headers: h, credentials: 'omit' }).catch(() => {}); return 0; }, [url, passHeaders])
+    .catch(() => {});
+  const net = await captured;
+  if (net && net.status && net.status < 400) return net;
+
+  // Fallback: in-page fetch where the CDN does send CORS (e.g. VixSrc / vix-content).
+  try {
+    const result = await page.evaluate(
+      async ([u, h]) => {
+        const res = await fetch(u, { headers: h, credentials: 'omit' });
+        const ab = await res.arrayBuffer();
+        const bytes = new Uint8Array(ab);
+        let bin = '';
+        const chunk = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunk) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+        const hdrs = {};
+        res.headers.forEach((v, k) => (hdrs[k] = v));
+        return { status: res.status, headers: hdrs, b64: btoa(bin) };
+      },
+      [url, passHeaders],
+    );
+    return { status: result.status, headers: result.headers, body: Buffer.from(result.b64, 'base64') };
+  } catch (e) {
+    if (net) return net; // return whatever the network layer saw, even if >=400
+    throw e;
+  }
 }
 
 // ── HLS playlist rewriting (so every child URL also flows through us) ─────────
@@ -186,26 +221,53 @@ async function sniffM3U8(embedUrl, { timeoutMs = 15000, debugAll = false } = {})
     grab(u, req.headers()['referer']);
     route.continue().catch(() => {});
   });
-  page.on('response', (res) => grab(res.url(), res.request().headers()['referer']));
+  page.on('response', (res) => {
+    grab(res.url(), res.request().headers()['referer']);
+  });
 
   await page.goto(embedUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs }).catch(() => {});
 
   const deadline = Date.now() + timeoutMs;
-  let clicked = false;
   while ((!found || debugAll) && Date.now() < deadline) {
     await page.waitForTimeout(500);
-    if (!clicked) {
-      // Nudge players that need a user gesture: click center of each frame.
-      for (const fr of page.frames()) {
-        await fr.evaluate(() => {
-          const el =
-            document.querySelector('video, .play, .jw-icon-display, #player, button') ||
-            document.body;
-          try { el && el.click(); } catch {}
-          document.querySelector('video')?.play?.().catch(() => {});
-        }).catch(() => {});
-      }
-      clicked = true;
+  }
+
+  // If no network m3u8 fired (player not auto-started), dig it out of the DOM /
+  // JWPlayer config / packed scripts, across every frame (the real player is in a
+  // cross-origin iframe). No clicks, no ad popups.
+  if (!found) {
+    for (const fr of page.frames()) {
+      const hit = await fr
+        .evaluate(() => {
+          const RX = /https?:\/\/[^\s"'<>\\]*\.m3u8[^\s"'<>\\]*/;
+          const v = document.querySelector('video');
+          if (v && /\.m3u8/.test(v.src || '')) return v.src;
+          try {
+            if (window.jwplayer) {
+              const pl = window.jwplayer().getPlaylist && window.jwplayer().getPlaylist();
+              const f = pl && (pl[0]?.file || pl[0]?.sources?.[0]?.file);
+              if (f && RX.test(f)) return f.match(RX)[0];
+            }
+          } catch (e) { /* no jwplayer here */ }
+          const txt = [...document.querySelectorAll('script')].map((s) => s.textContent || '').join('\n');
+          let m = txt.match(RX);
+          if (m) return m[0];
+          const packed = txt.match(/eval\(function\(p,a,c,k,e,[dr]\)[\s\S]*?\)\)\)/g) || txt.match(/eval\(function\(p,a,c,k,e,[dr]\)[\s\S]*?\)\)/g) || [];
+          for (const p of packed) {
+            try {
+              const r = '' + eval(p.slice(4));
+              const mm = r.match(RX);
+              if (mm) return mm[0];
+            } catch (e) { /* not this one */ }
+          }
+          return null;
+        })
+        .catch(() => null);
+      // Referer = the actual player frame's URL (e.g. the Lulustream embed), so
+      // /hls can host a real same-origin page there and fetch the CDN cross-origin.
+      // Referer = the actual player frame's URL (e.g. the Lulustream embed), so
+      // /hls can host a real same-origin page there and fetch the CDN cross-origin.
+      if (hit) { found = { url: hit, referer: fr.url() || embedUrl }; break; }
     }
   }
 
@@ -272,6 +334,84 @@ const PROVIDERS = {
     const hit = await sniffM3U8(embed);
     return hit ? { masterUrl: hit.url, referer: hit.referer } : null;
   },
+  // cuevana3n.pro — real Latino-DUB source. Search the title → open the movie page
+  // → read the Latino server tokens → sniff each embed for its master.m3u8. We skip
+  // the Lulustream host (tnmr.org), whose CDN is CORS/session-locked and can't be
+  // served; the other Latino hosts (morencius/vibuxer) are PNG-polyglot streams we
+  // de-PNG in /hls. Needs the movie title (TMDB id alone isn't enough to find the slug).
+  async cuevana({ type, title, year }) {
+    if (type !== 'movie' || !title) return null; // TV slugs differ; handled later
+    const base = 'https://cuevana3n.pro';
+    const page = await getPage('https://cuevana3n.pro');
+
+    // Find the /pelicula/{slug}. First visit to cuevana sets a cookie that clears
+    // the interstitial; do the search twice so the second pass renders results.
+    const q = encodeURIComponent(title);
+    let slug = null;
+    for (let i = 0; i < 2 && !slug; i++) {
+      await page.goto(`${base}/buscar?q=${q}`, { waitUntil: 'domcontentloaded', timeout: 12000 }).catch(() => {});
+      await page.goto(`${base}/explorar?s=${q}`, { waitUntil: 'domcontentloaded', timeout: 12000 }).catch(() => {});
+      const results = await page
+        .evaluate(() =>
+          [...document.querySelectorAll('a[href*="/pelicula/"]')].map((a) => ({
+            href: a.getAttribute('href'),
+            text: (a.textContent || '').trim().slice(0, 100),
+          })),
+        )
+        .catch(() => []);
+      if (results.length) {
+        const norm = (s) => (s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+        const want = norm(title);
+        const scored = results
+          .map((r) => {
+            const hay = norm(r.href + ' ' + r.text);
+            const words = want.split(' ').filter(Boolean);
+            const hit = words.filter((w) => hay.includes(w)).length;
+            return { r, score: hit / Math.max(1, words.length) };
+          })
+          .sort((a, b) => b.score - a.score);
+        if (scored[0] && scored[0].score >= 0.5) {
+          const href = scored[0].r.href;
+          slug = href.startsWith('http') ? href : base + href;
+        }
+      }
+    }
+    if (!slug) return null;
+
+    // Open the movie page (2nd visit passes the interstitial) and read Latino tokens.
+    let tokens = [];
+    for (let i = 0; i < 2 && !tokens.length; i++) {
+      await page.goto(slug, { waitUntil: 'domcontentloaded', timeout: 12000 }).catch(() => {});
+      tokens = await page
+        .evaluate(() => {
+          const out = [];
+          for (const li of document.querySelectorAll('[data-server]')) {
+            let lang = '?', n = li;
+            for (let k = 0; k < 8 && n; k++) {
+              const t = (n.textContent || '').slice(0, 60);
+              if (/Latino/i.test(t)) { lang = 'Latino'; break; }
+              if (/Subtitulad/i.test(t)) { lang = 'Sub'; break; }
+              n = n.parentElement;
+            }
+            out.push({ lang, ds: li.getAttribute('data-server') });
+          }
+          return out;
+        })
+        .catch(() => []);
+    }
+    const latino = tokens.filter((t) => t.lang === 'Latino' && /\?token=/.test(t.ds || ''));
+    if (!latino.length) return null;
+
+    // Sniff each Latino embed; use the first whose master.m3u8 is NOT on the
+    // CORS-locked Lulustream CDN (tnmr.org). Cap at 2 sniffs to bound latency.
+    for (const t of latino.slice(0, 2)) {
+      const hit = await sniffM3U8(t.ds, { timeoutMs: 16000 }).catch(() => null);
+      if (hit && hit.url && !/tnmr\.org/i.test(hit.url)) {
+        return { masterUrl: hit.url, referer: hit.referer };
+      }
+    }
+    return null;
+  },
   async vixsrc({ type, id, season, episode, lang }) {
     const page = await getPage('https://vixsrc.to');
     const apiPath =
@@ -302,13 +442,12 @@ const PROVIDERS = {
   },
 };
 
-// Default is VixSrc only: fast, verified, ad-free (it/en audio + ES audio when a
-// title has it + ES subtitles from the app). The Spanish-dub providers are wired
-// but OFF by default because their best source (vidsrc.cc) was down during
-// development and an unreachable host adds latency. Turn Spanish on when a source
-// is live with:  PROVIDER_ORDER="vidsrccc,vixsrc"  (vidsrccc = labelled Latino
-// servers; add vidsrcnet for the headless sniffer). See README → "Español".
-const PROVIDER_ORDER = (process.env.PROVIDER_ORDER || 'vixsrc')
+// Default: cuevana (real Latino DUB, ad-free) first, VixSrc (it/en, fast) as the
+// always-works fallback. cuevana is slower (~30-55s: it scrapes the title's slug and
+// headlessly sniffs the Latino embed), so for an English-only / fast setup use
+//   PROVIDER_ORDER="vixsrc"
+// See README → "Español (doblaje)".
+const PROVIDER_ORDER = (process.env.PROVIDER_ORDER || 'cuevana,vixsrc')
   .split(',')
   .map((s) => s.trim())
   .filter((s) => PROVIDERS[s]);
@@ -346,14 +485,18 @@ const server = http.createServer(async (req, res) => {
     const season = Number(url.searchParams.get('season')) || undefined;
     const episode = Number(url.searchParams.get('episode')) || undefined;
     const lang = url.searchParams.get('lang') || 'es';
+    const title = url.searchParams.get('title') || '';
+    const year = url.searchParams.get('year') || '';
     if (!id) return send(res, 400, JSON.stringify({ error: 'missing id' }), { 'Content-Type': 'application/json' });
 
     const attempts = [];
     for (const name of PROVIDER_ORDER) {
       try {
+        // cuevana scrape+sniff is slower than the API providers — give it more room.
+        const budget = name === 'cuevana' ? 55000 : 11000;
         const r = await Promise.race([
-          PROVIDERS[name]({ type, id, season, episode, lang }),
-          new Promise((_, rej) => setTimeout(() => rej(new Error('provider timeout')), 11000)),
+          PROVIDERS[name]({ type, id, season, episode, lang, title, year }),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('provider timeout')), budget)),
         ]);
         if (r && r.masterUrl) {
           const hParam = b64({ Referer: r.referer, Origin: originOf(r.referer) });
@@ -403,11 +546,27 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    // De-PNG: some Latino CDNs (morencius/vibuxer) serve each .ts segment as a
+    // PNG-polyglot — a tiny PNG header with the real MPEG-TS stream appended after
+    // IEND — to abuse image CDNs and dodge blocks. The player strips it client-side;
+    // we do the same so the segment is clean MPEG-TS the browser can decode.
+    let body = up.body;
+    if (body && body.length > 8 && body[0] === 0x89 && body[1] === 0x50 && body[2] === 0x4e && body[3] === 0x47) {
+      const iend = body.indexOf(Buffer.from('IEND'));
+      if (iend !== -1) {
+        const tsStart = iend + 8; // IEND + 4-byte CRC
+        if (body[tsStart] === 0x47) body = body.subarray(tsStart);
+      }
+    }
+
     const outHeaders = { 'Cache-Control': 'no-store' };
-    for (const k of ['content-type', 'content-length', 'accept-ranges', 'content-range']) {
+    for (const k of ['accept-ranges', 'content-range']) {
       if (up.headers[k]) outHeaders[k] = up.headers[k];
     }
-    return send(res, up.status, up.body, outHeaders);
+    // Force a sane media content-type (upstream lies with image/png) and the real length.
+    outHeaders['content-type'] = /\.(ts|m4s)(\?|$)/i.test(target) || body !== up.body ? 'video/mp2t' : (up.headers['content-type'] || 'application/octet-stream');
+    outHeaders['content-length'] = String(body.length);
+    return send(res, up.status, body, outHeaders);
   }
 
   send(res, 404, 'not found', { 'Content-Type': 'text/plain' });
