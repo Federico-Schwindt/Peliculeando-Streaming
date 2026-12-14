@@ -278,6 +278,11 @@ async function sniffM3U8(embedUrl, { timeoutMs = 15000, debugAll = false } = {})
 }
 
 // ── Providers ────────────────────────────────────────────────────────────────
+// Short-lived cache of resolved cuevana masters (per title/id) so reloads and
+// seeks don't re-scrape. Tokens stay valid for hours; 20 min is a safe TTL.
+const CUEVANA_CACHE = new Map();
+const CUEVANA_TTL_MS = 20 * 60 * 1000;
+
 // Each returns { masterUrl, referer } or null. Spanish-capable providers go first
 // in PROVIDER_ORDER; VixSrc (it/en, but reliable) is the always-works fallback.
 const PROVIDERS = {
@@ -339,9 +344,17 @@ const PROVIDERS = {
   // the Lulustream host (tnmr.org), whose CDN is CORS/session-locked and can't be
   // served; the other Latino hosts (morencius/vibuxer) are PNG-polyglot streams we
   // de-PNG in /hls. Needs the movie title (TMDB id alone isn't enough to find the slug).
-  async cuevana({ type, title, year }) {
+  async cuevana({ type, id, title, year }) {
     if (type !== 'movie' || !title) return null; // TV slugs differ; handled later
     const base = 'https://cuevana3n.pro';
+
+    // Cache the resolved master per title so reloads / seeks / server-switches are
+    // instant instead of re-running the scrape+sniff (~3-18s). The stream tokens are
+    // valid for hours, so a short TTL is safe and well within that window.
+    const cacheKey = `cuevana:${id || title}`;
+    const cached = CUEVANA_CACHE.get(cacheKey);
+    if (cached && Date.now() - cached.ts < CUEVANA_TTL_MS) return { masterUrl: cached.masterUrl, referer: cached.referer };
+
     const page = await getPage('https://cuevana3n.pro');
 
     // Find the /pelicula/{slug}. First visit to cuevana sets a cookie that clears
@@ -349,7 +362,6 @@ const PROVIDERS = {
     const q = encodeURIComponent(title);
     let slug = null;
     for (let i = 0; i < 2 && !slug; i++) {
-      await page.goto(`${base}/buscar?q=${q}`, { waitUntil: 'domcontentloaded', timeout: 12000 }).catch(() => {});
       await page.goto(`${base}/explorar?s=${q}`, { waitUntil: 'domcontentloaded', timeout: 12000 }).catch(() => {});
       const results = await page
         .evaluate(() =>
@@ -402,15 +414,25 @@ const PROVIDERS = {
     const latino = tokens.filter((t) => t.lang === 'Latino' && /\?token=/.test(t.ds || ''));
     if (!latino.length) return null;
 
-    // Sniff each Latino embed; use the first whose master.m3u8 is NOT on the
-    // CORS-locked Lulustream CDN (tnmr.org). Cap at 2 sniffs to bound latency.
-    for (const t of latino.slice(0, 2)) {
-      const hit = await sniffM3U8(t.ds, { timeoutMs: 16000 }).catch(() => null);
+    // Sniff the Latino embeds sequentially and take the first whose master.m3u8 is
+    // NOT the CORS-locked Lulustream CDN (tnmr.org). Key speed trick: a SHORT per-
+    // sniff timeout (7s). The good hosts (morencius/vibuxer) surface their m3u8 in
+    // ~2s; the Lulustream embed is slow and always discarded, so capping at 7s drops
+    // it quickly instead of burning its full 16s. (Running the sniffs in parallel
+    // overloads the shared browser and crashes it, so we stay sequential.)
+    // The first Latino server is (empirically) the slow CORS-locked Lulustream one
+    // we always discard, so try it LAST — the fast hosts usually sit at index 1+.
+    const order = latino.length > 1 ? [...latino.slice(1), latino[0]] : latino;
+    let winner = null;
+    for (const t of order.slice(0, 3)) {
+      const hit = await sniffM3U8(t.ds, { timeoutMs: 7000 }).catch(() => null);
       if (hit && hit.url && !/tnmr\.org/i.test(hit.url)) {
-        return { masterUrl: hit.url, referer: hit.referer };
+        winner = { masterUrl: hit.url, referer: hit.referer };
+        break;
       }
     }
-    return null;
+    if (winner) CUEVANA_CACHE.set(cacheKey, { ...winner, ts: Date.now() });
+    return winner;
   },
   async vixsrc({ type, id, season, episode, lang }) {
     const page = await getPage('https://vixsrc.to');
